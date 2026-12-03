@@ -15,10 +15,18 @@ generated on each run and are ignored by Git in this directory.
 ## Results
 
 The seed-42 run produced 14 turns in 60.00 s, with 4.30 s of overlapping
-speech according to the oracle guide. For this recording, adding 64 ms of
-silent context on each side improved mean SDR over the mixture by **27.77 dB**
-on the full recording and **31.06 dB** on overlap alone. Without added context,
-the corresponding improvements were **0.90 dB** and **0.49 dB**.
+speech according to the oracle guide. All values below are SDR in dB.
+Parentheses show improvement over the mic-0 mixture. Padded GSS uses
+64 ms of silence on each side.
+
+| Region | Speaker | Mixture (mic 0) | GSS, no context | Padded GSS |
+|---|---|---:|---:|---:|
+| Full recording | 1272 | 0.80 | 2.90 (+2.10) | 27.75 (+26.95) |
+| Full recording | 1462 | -0.80 | -1.10 (-0.30) | 27.79 (+28.59) |
+| Full recording | Mean | 0.00 | 0.90 (+0.90) | 27.77 (+27.77) |
+| Overlap only | 1272 | -1.56 | 0.25 (+1.81) | 29.94 (+31.50) |
+| Overlap only | 1462 | 1.56 | 0.72 (-0.84) | 32.18 (+30.62) |
+| Overlap only | Mean | 0.00 | 0.49 (+0.49) | 31.06 (+31.06) |
 
 After running the command, open `scores.md` in the output directory for the
 per-speaker and mean SDR table from your run, or `scores.json` for full precision.

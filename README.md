@@ -87,6 +87,14 @@ PYTHONPATH=src python gss_validation/validate.py /path/to/LibriSpeech
 The script generates the audio, oracle RTTM, and SDR reports (including a
 Markdown results table) in `gss_validation/`; generated files are gitignored.
 
+Mean SDR across the two speakers for the seed-42 recording
+([per-speaker results](gss_validation/README.md#results)):
+
+| Evaluation region | Mixture (mic 0) | GSS, no context | GSS, 64 ms of silence per side |
+|---|---:|---:|---:|
+| Full recording (60.00 s) | 0.00 dB | 0.90 dB | 27.77 dB |
+| Overlap only (4.30 s) | 0.00 dB | 0.49 dB | 31.06 dB |
+
 ## Usage
 
 ### Guided Enhancement
