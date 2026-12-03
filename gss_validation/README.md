@@ -46,6 +46,22 @@ speaker-frames whose label differs from the oracle.
   deviations are in `scores.md`/`scores.json` and `perturbation_scores.md`/`.json`.
 - This is one synthetic conversation and one noise excerpt, not a corpus benchmark.
 
+### Speaker overlap ratios
+
+All ratios use the original silence-aware oracle activity. The overlap is
+the time when **both speakers are active**, not merely when their source
+utterance files overlap. Denominators are shown explicitly:
+
+| Denominator | Duration (s) | Overlap (s) | Overlap ratio |
+|---|---:|---:|---:|
+| Full recording | 60.00 | 4.30 | 7.17% |
+| Any speaker active (union) | 52.88 | 4.30 | 8.13% |
+| Speaker 1272 active | 31.27 | 4.30 | 13.75% |
+| Speaker 1462 active | 25.91 | 4.30 | 16.60% |
+
+The remaining 7.12 s have neither speaker active. `scores.json` stores ratios
+as fractions in `activity_summary`; `scores.md` displays them as percentages.
+
 ## What is measured
 
 - **Conversation:** 60 s at 16 kHz. Alternate real 3-7 s utterances from
@@ -58,9 +74,6 @@ speaker-frames whose label differs from the oracle.
   pauses in the audio, without marking those pauses as speech. Speaker identity
   is known; boundaries are energy-based estimates, not hand annotations.
   `oracle.rttm` exports the same activity used by GSS.
-- **Overlap:** 4.30 s with both speakers active, i.e. 7.17% of the recording,
-  8.13% of the 52.88 s with any speech, 13.75% of reader 1272's 31.27 s and
-  16.60% of reader 1462's 25.91 s. Neither speaker is active for 7.12 s.
 - **Mix:** mic 0 sums the two sources. Relative to mic 0, mic 1 delays reader
   1272 by 3 samples (gain 0.80) and advances reader 1462 by 2 samples (gain
   1.15). Add independent mic noise at nominal 35 dB SNR. There is no simulated
