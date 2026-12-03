@@ -3,111 +3,48 @@
 From the repository root, with the project dependencies installed:
 
 ```bash
-PYTHONPATH=src python gss_validation/validate.py /path/to/LibriSpeech
-```
-
-Pass the **parent of `dev-clean/`** (e.g. `./LibriSpeech`). The script runs on CPU
-without downloading data. By default the baseline results go beside the script;
-with `--musan /path/to/musan` they go into `musan_10db/` beside it instead.
-Rerunning overwrites that condition's results; `--out-dir DIR` sets the exact
-destination. WAVs, RTTMs, turn lists and score reports are generated locally.
-
-## Results
-
-The seed-42 run produced 14 turns in 60.00 s, with 4.30 s of overlapping
-speech according to the oracle guide. All values below are SDR in dB.
-Parentheses show improvement over the mic-0 mixture. Padded GSS uses
-64 ms of silence on each side. Blind BSS uses three output sources; its two
-speaker outputs are matched to references by maximizing mean full-recording SDR,
-and that same assignment is used for the overlap scores.
-
-| Region | Speaker | Mixture (mic 0) | GSS, no context | Padded GSS | Blind BSS |
-|---|---|---:|---:|---:|---:|
-| Full recording | 1272 | 0.80 | 2.90 (+2.10) | 27.75 (+26.95) | 8.13 (+7.33) |
-| Full recording | 1462 | -0.80 | -1.10 (-0.30) | 27.79 (+28.59) | 21.30 (+22.10) |
-| Full recording | Mean | 0.00 | 0.90 (+0.90) | 27.77 (+27.77) | 14.71 (+14.72) |
-| Overlap only | 1272 | -1.56 | 0.25 (+1.81) | 29.94 (+31.50) | 7.25 (+8.81) |
-| Overlap only | 1462 | 1.56 | 0.72 (-0.84) | 32.18 (+30.62) | 23.69 (+22.13) |
-| Overlap only | Mean | 0.00 | 0.49 (+0.49) | 31.06 (+31.06) | 15.47 (+15.47) |
-
-After running the command, open `scores.md` in the output directory for the
-per-speaker and mean SDR table from your run, or `scores.json` for full precision.
-
-### Speaker overlap ratios
-
-All ratios use the original silence-aware oracle activity. The overlap is
-the time when **both speakers are active**, not merely when their source
-utterance files overlap. Denominators are shown explicitly:
-
-| Denominator | Duration (s) | Overlap (s) | Overlap ratio |
-|---|---:|---:|---:|
-| Full recording | 60.00 | 4.30 | 7.17% |
-| Any speaker active (union) | 52.88 | 4.30 | 8.13% |
-| Speaker 1272 active | 31.27 | 4.30 | 13.75% |
-| Speaker 1462 active | 25.91 | 4.30 | 16.60% |
-
-The remaining 7.12 s have neither speaker active. `scores.json` stores ratios
-as fractions in `activity_summary`; `scores.md` displays them as percentages.
-
-### Oracle diarization perturbation
-
-```bash
-# Baseline: nominal 35 dB synthetic microphone noise
+# Baseline: 35 dB synthetic microphone noise only
 PYTHONPATH=src python gss_validation/validate.py /path/to/LibriSpeech --perturb-diarization
-# Same recording and guides with added MUSAN noise at +10 dB
+# Same recording and guides with MUSAN noise added at +10 dB
 PYTHONPATH=src python gss_validation/validate.py /path/to/LibriSpeech \
     --musan /path/to/musan --perturb-diarization
 ```
 
-The question is **how much separation quality is retained when the timing of
-the activity guide is inaccurate**. This is an inference-time robustness test.
-The sweep perturbs **each contiguous oracle activity interval**,
-including the boundaries around internal pauses. Start and end offsets are
-independent, uniformly sampled on the 10 ms grid within the stated bounds.
-Clip endpoints to the recording, drop intervals with end <= start, and union
-overlapping intervals of the same speaker. This is not a uniform shift of the
-whole track or a speaker-label swap.
+Pass the **parent of `dev-clean/`** (e.g. `./LibriSpeech`). The script runs on CPU
+without downloading data. Omit `--perturb-diarization` to skip the 15 jittered
+GSS runs. Baseline results go beside the script, MUSAN results into `musan_10db/`;
+`--out-dir DIR` overrides this. All WAVs, RTTMs and reports are generated locally.
 
-Both noise conditions use the **same** references, three sets of jittered
-guides (seeds 42, 43, 44 at each magnitude), GSS settings, 64 ms of context
-per side, and original 4.30 s overlap mask. A changed label is one speaker's
-10 ms frame whose activity differs from its unperturbed value. The fraction
-is over all 12,000 speaker-frames, not just speech. SDR in dB is averaged
-over both speakers; `+/-` after a score is the population standard deviation
-across the three seeds, not a confidence interval.
+## Results
 
-| Maximum boundary jitter | Labels changed | Baseline: full SDR | Baseline: overlap SDR | MUSAN: full SDR | MUSAN: overlap SDR |
+Mean SDR (dB) of the two speakers at mic 0. **Full** is the whole 60 s recording;
+**overlap** is the 4.30 s in which both speakers are active. **GSS** is ordinary
+guided GSS with the oracle guide. In the **±X** rows every guide boundary is shifted
+independently by up to X (mean of 3 seeds). **Guide error** is the share of 10 ms
+speaker-frames whose label differs from the oracle.
+
+| Method | Guide error | Baseline full | Baseline overlap | MUSAN +10 dB full | MUSAN +10 dB overlap |
 |---|---:|---:|---:|---:|---:|
-| 0 (oracle) | 0.00% | 27.77 | 31.06 | 14.83 | 17.52 |
-| +/-50 ms | 1.86% | 27.63 +/- 0.04 | 30.86 +/- 0.06 | 14.83 +/- 0.00 | 17.51 +/- 0.01 |
-| +/-100 ms | 3.24% | 27.39 +/- 0.02 | 30.45 +/- 0.04 | 14.82 +/- 0.00 | 17.49 +/- 0.00 |
-| +/-200 ms | 5.73% | 27.20 +/- 0.04 | 30.18 +/- 0.06 | 14.81 +/- 0.01 | 17.48 +/- 0.01 |
-| +/-500 ms | 11.28% | 26.83 +/- 0.16 | 29.64 +/- 0.22 | 14.45 +/- 0.26 | 17.11 +/- 0.26 |
-| +/-1 s | 17.52% | 26.53 +/- 0.20 | 29.31 +/- 0.20 | 14.22 +/- 0.02 | 16.89 +/- 0.03 |
-| +/-2 s | 25.30% | 26.32 +/- 0.14 | 29.08 +/- 0.10 | 13.98 +/- 0.33 | 16.68 +/- 0.31 |
-| +/-5 s | 44.22% | 16.66 +/- 5.68 | 18.44 +/- 6.17 | 7.24 +/- 3.94 | 9.56 +/- 4.51 |
+| Mixture (mic 0) | – | 0.00 | 0.00 | -0.81 | -0.37 |
+| Blind BSS (no guide) | – | 11.47 | 11.78 | 7.33 | 8.75 |
+| **GSS, oracle guide** | 0% | **27.79** | **31.09** | **14.84** | **17.52** |
+| GSS, ±1 s | 17.52% | 26.53 | 29.31 | 14.23 | 16.90 |
+| GSS, ±2 s | 25.30% | 26.32 | 29.08 | 13.99 | 16.69 |
+| GSS, ±3 s | 32.07% | 26.31 | 29.05 | 12.58 | 16.07 |
+| GSS, ±4 s | 39.24% | 20.85 | 22.93 | 9.22 | 11.77 |
+| GSS, ±5 s | 44.22% | 16.74 | 18.49 | 7.28 | 9.56 |
 
-With MUSAN, the mean full-recording SDR loss relative to the **same noisy
-mixture with oracle timing** was 0.85 dB at +/-2 s, versus 7.60 dB at +/-5 s.
-At +/-5 s, the noisy full-recording SDR ranged from 4.12 to 12.80 dB across
-seeds; the mean (7.24 dB) was below blind BSS on that mixture (9.28 dB).
-These bounds are not universal tolerances: this is one conversation and one
-noise excerpt. The JSON reports give the per-trial scores and dropped intervals.
-
-### MUSAN noise condition
-
-The second command above adds the first 60 s of **`noise/free-sound/noise-free-sound-0030.wav`**
-from [MUSAN](https://www.openslr.org/17/), listed as background noise in the
-Free Sound subset (marked public domain). Noise at mic 1 is the same waveform
-delayed by one sample at gain 0.95. At mic 0 the RMS of the **sum of the two
-clean speakers** divided by the RMS of the **added MUSAN component** is +10 dB
-over the full recording. The baseline's microphone noise is retained, and
-neither reference waveforms nor oracle activity are changed.
-
-| Scored region | Mic 0 mixture | GSS, no context | Padded oracle GSS | Blind BSS |
-|---|---:|---:|---:|---:|
-| Full recording (60.00 s) | -0.81 dB | -0.06 dB | 14.83 dB | 9.28 dB |
-| Original overlap (4.30 s) | -0.37 dB | 0.26 dB | 17.52 dB | 11.02 dB |
+- **Where GSS starts to degrade:** up to ±2 s every seed stays within 1.7 dB
+  (baseline) and 1.3 dB (MUSAN) of the oracle guide in full-recording SDR. From
+  ±3 s the loss depends on the seed: with MUSAN one seed loses 3.5 dB, and at ±4 s
+  one baseline seed falls to 11.41 dB (-16.4 dB). At ±5 s, GSS with MUSAN is no
+  better than blind BSS.
+- For boundary-jitter augmentation on this data, ±2 s keeps GSS output close to
+  the oracle; ±3 s starts to lose SDR with noise, and ±4 s or more can break it.
+  The resolution is 1 s with 3 seeds.
+- Per-speaker SDRs, improvements over the mixture, per-seed scores and standard
+  deviations are in `scores.md`/`scores.json` and `perturbation_scores.md`/`.json`.
+- This is one synthetic conversation and one noise excerpt, not a corpus benchmark.
 
 ## What is measured
 
@@ -121,21 +58,34 @@ neither reference waveforms nor oracle activity are changed.
   pauses in the audio, without marking those pauses as speech. Speaker identity
   is known; boundaries are energy-based estimates, not hand annotations.
   `oracle.rttm` exports the same activity used by GSS.
+- **Overlap:** 4.30 s with both speakers active, i.e. 7.17% of the recording,
+  8.13% of the 52.88 s with any speech, 13.75% of reader 1272's 31.27 s and
+  16.60% of reader 1462's 25.91 s. Neither speaker is active for 7.12 s.
 - **Mix:** mic 0 sums the two sources. Relative to mic 0, mic 1 delays reader
   1272 by 3 samples (gain 0.80) and advances reader 1462 by 2 samples (gain
   1.15). Add independent mic noise at nominal 35 dB SNR. There is no simulated
   reverberation. Each clean reference is the corresponding contribution at mic 0.
-- **GSS:** processes the full mixture with both activity tracks, fixed reference
-  mic 0, no WPE and no BAN gain normalization. Compare ordinary zero-context
-  enhancement with one FFT window (1,024 samples / 64 ms) of silent context
-  on each side. The latter is passed as explicit context and removed by GSS;
-  both outputs cover exactly the same 60 s.
+- **MUSAN +10 dB:** additionally mix the first 60 s of
+  `noise/free-sound/noise-free-sound-0030.wav` from
+  [MUSAN](https://www.openslr.org/17/) (Free Sound subset, marked public domain).
+  At mic 0, the RMS of the two clean speakers' sum is 10 dB above the added noise;
+  mic 1 gets the same noise delayed by one sample at gain 0.95. References and
+  oracle activity are unchanged.
+- **GSS:** `GSS.enhance()` called directly on the full 60 s mixture with both
+  activity tracks, fixed reference mic 0, no WPE and no BAN gain normalization.
 - **Blind BSS:** runs on the same mixture with no speaker-activity guide and
-  three sources (two speakers plus an extra source), using seed 42 and 64 ms of
-  silent context per side. For scoring only, match two outputs to the references
-  by maximizing mean SDR over the full recording; reuse that assignment for the
-  overlap score. This is post-hoc permutation matching, not diarization or
-  speaker identification by the blind model.
+  three sources (two speakers plus an extra source), using seed 42. For scoring
+  only, match two outputs to the references by maximizing mean SDR over the full
+  recording; reuse that assignment for the overlap score. This is post-hoc
+  permutation matching, not diarization or speaker identification by the blind model.
+- **Guide jitter:** finds how much diarization-boundary jitter, e.g. as data
+  augmentation, GSS tolerates before its output degrades. Each contiguous oracle
+  activity interval, including its boundaries around internal pauses, gets
+  independent start and end offsets drawn uniformly on the 10 ms grid within ±X
+  (X = 1-5 s, seeds 42-44). Intervals are clipped to the recording, dropped if
+  end <= start, and merged with the same speaker's overlapping intervals. Speaker
+  labels are never swapped, and scoring regions stay at the original oracle
+  overlap. Both noise conditions use the same jittered guides.
 - **SDR:** `10 log10(sum(reference^2) / sum((estimate - reference)^2))`, in dB.
   No alignment, gain fitting or output gating. Guided GSS uses its known
   speaker IDs; blind BSS uses the post-hoc assignment described above. Score mic 0
@@ -149,8 +99,7 @@ neither reference waveforms nor oracle activity are changed.
 |---|---|
 | `mixture.wav` | Two-channel input |
 | `reference_<speaker>.wav` | Clean mono evaluation target |
-| `enhanced_<speaker>.wav` | GSS with no added context |
-| `enhanced_padded_<speaker>.wav` | GSS with explicit silent context, cropped back to 60 s |
+| `enhanced_<speaker>.wav` | GSS with the oracle guide |
 | `blind_bss_<index>.wav` | One of the three blind-BSS outputs; speaker mapping is recorded in `scores.json` |
 | `turns.json` | Source FLACs, offsets, and placement in samples (end exclusive) |
 | `oracle.rttm` | Silence-aware activity, including overlap |
@@ -158,12 +107,6 @@ neither reference waveforms nor oracle activity are changed.
 | `perturbation_scores.json`, `perturbation_scores.md` | Optional boundary-jitter sweep: all trials and summary |
 | `perturbed_<ms>ms_seed<seed>.rttm` | Optional perturbed GSS guide |
 | `perturbed_<ms>ms_seed<seed>_<speaker>.wav` | Optional perturbed-guide separation, without output gating |
-
-**Why two context conditions?** In the checkout tested, with FFT 1024 and hop
-256, zero context converts to **-3 frames**. The left-context mask slice then
-zeros all but the last three frames before beamforming. Explicit silent context
-is a control for this behavior, not additional information about the sources.
-This is a single synthetic recording, not a corpus-wide benchmark.
 
 Source recordings: **LibriSpeech** (c) 2014 Vassil Panayotov,
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The WAVs are
