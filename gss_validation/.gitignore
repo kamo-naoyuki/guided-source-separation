@@ -3,3 +3,6 @@ oracle.rttm
 turns.json
 scores.json
 scores.md
+perturbed_*.rttm
+perturbation_scores.json
+perturbation_scores.md

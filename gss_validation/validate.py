@@ -1,6 +1,7 @@
 """Reproduce the two-speaker LibriSpeech GSS experiment on CPU."""
 
 import argparse
+import itertools
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -16,6 +17,7 @@ FRAME = SR // 100
 SAMPLES = 60 * SR
 SPEAKERS = ("1272", "1462")
 SEED = 42
+NUM_BSS_SOURCES = len(SPEAKERS) + 1
 
 
 def speech_frames(frames: np.ndarray) -> np.ndarray:
@@ -123,10 +125,172 @@ def separate(frontend: GSS, mix: np.ndarray, guide: np.ndarray, context: int) ->
     return enhanced
 
 
+def separate_blind(frontend: GSS, mix: np.ndarray, context: int) -> np.ndarray:
+    if context:
+        mix = np.pad(mix, ((0, 0), (context, context)))
+    result = frontend.enhance_unguided(
+        mix,
+        num_sources=NUM_BSS_SOURCES,
+        left_context=context,
+        right_context=context,
+        random_seed=SEED,
+    )
+    outputs = result["audio"]
+    if not isinstance(outputs, np.ndarray):
+        raise TypeError("Expected NumPy outputs from blind BSS")
+    if outputs.shape != (NUM_BSS_SOURCES, SAMPLES) or not np.isfinite(outputs).all():
+        raise ValueError(f"Invalid blind-BSS output: expected {NUM_BSS_SOURCES} finite waveforms")
+    return outputs
+
+
+def match_blind_sources(references: np.ndarray, outputs: np.ndarray) -> tuple[int, ...]:
+    if outputs.shape[0] < references.shape[0]:
+        raise ValueError("Blind BSS must produce at least one output per reference speaker")
+    return max(
+        itertools.permutations(range(outputs.shape[0]), references.shape[0]),
+        key=lambda assignment: sum(
+            sdr(references[i], outputs[source]) for i, source in enumerate(assignment)
+        ),
+    )
+
+
+def perturb_activity(activity: np.ndarray, max_shift_ms: int, seed: int) -> tuple[np.ndarray, int]:
+    if max_shift_ms < 0 or max_shift_ms % 10:
+        raise ValueError("Boundary jitter must be a nonnegative multiple of 10 ms")
+    rng = np.random.default_rng(seed)
+    limit = max_shift_ms // 10
+    perturbed = np.zeros_like(activity)
+    dropped = 0
+    for speaker, row in enumerate(activity):
+        edges = np.flatnonzero(np.diff(row, prepend=False, append=False)).reshape(-1, 2)
+        shifted = np.clip(
+            edges + rng.integers(-limit, limit + 1, size=edges.shape), 0, activity.shape[1]
+        )
+        for start, end in shifted:
+            if end <= start:
+                dropped += 1
+            else:
+                perturbed[speaker, start:end] = True
+    return perturbed, dropped
+
+
+def evaluate_perturbations(
+    frontend: GSS,
+    mix: np.ndarray,
+    references: np.ndarray,
+    activity: np.ndarray,
+    oracle_estimate: np.ndarray,
+    out: Path,
+) -> None:
+    # Evaluation regions always come from the original oracle, never the noisy guide.
+    regions = {"full": np.ones(mix.shape[1], dtype=bool), "overlap": activity.all(0).repeat(FRAME)}
+    baseline = {
+        region: {
+            speaker: sdr(references[i, mask], oracle_estimate[i, mask])
+            for i, speaker in enumerate(SPEAKERS)
+        }
+        for region, mask in regions.items()
+    }
+    baseline_means = {
+        region: float(np.mean(list(row.values()))) for region, row in baseline.items()
+    }
+    seeds = (42, 43, 44)
+    trials = []
+    summary = {}
+    lines = [
+        "# Oracle diarization boundary jitter",
+        "",
+        f"Fixed {mix.shape[1] / SR:.2f} s mixture and original "
+        f"{regions['overlap'].sum() / SR:.2f} s overlap evaluation region. "
+        "Only the GSS activity guide changes; all runs use 64 ms of silent context per side.",
+        "",
+        "Independent uniform start/end jitter on the 10 ms grid; speaker labels are unchanged. "
+        "Clip endpoints to the recording, drop end <= start intervals, and union same-speaker "
+        "overlaps. Scores are speaker-mean SDR in dB, averaged over seeds 42, 43, 44. "
+        "Std is population standard deviation over these three trials, not a confidence interval.",
+        "",
+        "| Maximum jitter | Full SDR (mean +/- std) | Change vs oracle | "
+        "Original overlap SDR (mean +/- std) | Change vs oracle |",
+        "|---|---:|---:|---:|---:|",
+        f"| 0 ms (oracle) | {baseline_means['full']:.2f} | 0.00 | "
+        f"{baseline_means['overlap']:.2f} | 0.00 |",
+    ]
+    for max_shift_ms in (50, 100, 200, 500):
+        means: dict[str, list[float]] = {region: [] for region in regions}
+        for seed in seeds:
+            perturbed, dropped = perturb_activity(activity, max_shift_ms, seed)
+            name = f"perturbed_{max_shift_ms}ms_seed{seed}"
+            write_rttm(out / f"{name}.rttm", perturbed)
+            estimates = separate(
+                frontend,
+                mix,
+                perturbed.repeat(FRAME, axis=1).astype(np.float32),
+                frontend.fft_length,
+            )
+            for speaker, audio in zip(SPEAKERS, estimates):
+                sf.write(out / f"{name}_{speaker}.wav", audio, SR, subtype="FLOAT")
+            scores = {}
+            for region, mask in regions.items():
+                row = {
+                    speaker: sdr(references[i, mask], estimates[i, mask])
+                    for i, speaker in enumerate(SPEAKERS)
+                }
+                mean = float(np.mean(list(row.values())))
+                means[region].append(mean)
+                scores[region] = dict(
+                    speakers=row, mean=mean, delta_vs_oracle=mean - baseline_means[region]
+                )
+            trials.append(
+                dict(
+                    max_shift_ms=max_shift_ms,
+                    seed=seed,
+                    dropped_intervals=dropped,
+                    changed_activity_fraction=float(np.mean(perturbed != activity)),
+                    sdr_db=scores,
+                )
+            )
+        stats = {
+            region: dict(
+                mean=float(np.mean(values)),
+                std=float(np.std(values)),
+                delta_vs_oracle=float(np.mean(values)) - baseline_means[region],
+            )
+            for region, values in means.items()
+        }
+        summary[str(max_shift_ms)] = stats
+        full, overlap = stats["full"], stats["overlap"]
+        lines.append(
+            f"| +/-{max_shift_ms} ms | {full['mean']:.2f} +/- {full['std']:.2f} "
+            f"| {full['delta_vs_oracle']:+.2f} | {overlap['mean']:.2f} +/- {overlap['std']:.2f} "
+            f"| {overlap['delta_vs_oracle']:+.2f} |"
+        )
+    report = dict(
+        data_seed=SEED,
+        perturbation_seeds=seeds,
+        context_samples_per_side=frontend.fft_length,
+        overlap_s=float(regions["overlap"].sum() / SR),
+        oracle_sdr_db=baseline,
+        oracle_mean_sdr_db=baseline_means,
+        summary_sdr_db=summary,
+        trials=trials,
+    )
+    (out / "perturbation_scores.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n"
+    )
+    text = "\n".join(lines) + "\n"
+    (out / "perturbation_scores.md").write_text(text)
+    print(text)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("librispeech", type=Path, help="LibriSpeech root containing dev-clean/")
     parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent)
+    parser.add_argument(
+        "--perturb-diarization",
+        action="store_true",
+        help="Also evaluate +/-50/100/200/500 ms oracle boundary jitter with three seeds",
+    )
     args = parser.parse_args()
     out = args.out_dir
     out.mkdir(parents=True, exist_ok=True)
@@ -135,6 +299,18 @@ def main() -> None:
     overlap = activity.all(axis=0).repeat(FRAME)
     if not overlap.any() or not (activity.sum(axis=0) == 1).any():
         raise ValueError("The simulation must contain both overlapped and single-speaker speech")
+    overlap_s = float(overlap.sum() / SR)
+    speech_union_s = float(activity.any(axis=0).sum() * FRAME / SR)
+    duration_s = mix.shape[1] / SR
+    speaker_activity = {
+        speaker: {
+            "speech_s": float(activity[i].sum() * FRAME / SR),
+            "overlap_ratio": float(
+                np.count_nonzero(activity[i] & activity.all(axis=0)) / np.count_nonzero(activity[i])
+            ),
+        }
+        for i, speaker in enumerate(SPEAKERS)
+    }
     sf.write(out / "mixture.wav", mix.T, SR, subtype="FLOAT")
     write_rttm(out / "oracle.rttm", activity)
     (out / "turns.json").write_text(json.dumps(turns, indent=2) + "\n")
@@ -157,6 +333,13 @@ def main() -> None:
         for speaker, audio in zip(SPEAKERS, estimates[name]):
             sf.write(out / f"{name}_{speaker}.wav", audio, SR, subtype="FLOAT")
 
+    blind_context = frontend.fft_length
+    blind_outputs = separate_blind(frontend, mix, blind_context)
+    blind_assignment = match_blind_sources(refs, blind_outputs)
+    blind_estimates = blind_outputs[list(blind_assignment)]
+    for source_id, audio in enumerate(blind_outputs):
+        sf.write(out / f"blind_bss_{source_id}.wav", audio, SR, subtype="FLOAT")
+
     scores = {}
     for region, mask in (("full", slice(None)), ("overlap", overlap)):
         rows = {}
@@ -167,6 +350,8 @@ def main() -> None:
             for name, estimate in estimates.items():
                 row[name] = sdr(ref, estimate[i, mask])
                 row[name + "_improvement"] = row[name] - before
+            row["blind_bss"] = sdr(ref, blind_estimates[i, mask])
+            row["blind_bss_improvement"] = row["blind_bss"] - before
             rows[speaker] = row
         rows["mean"] = {
             key: float(np.mean([row[key] for row in rows.values()])) for key in rows[SPEAKERS[0]]
@@ -175,10 +360,31 @@ def main() -> None:
     report = dict(
         seed=SEED,
         sample_rate=SR,
-        duration_s=SAMPLES / SR,
-        overlap_s=float(overlap.sum() / SR),
+        duration_s=duration_s,
+        overlap_s=overlap_s,
         turns=len(turns),
+        activity_summary=dict(
+            speech_union_s=speech_union_s,
+            neither_s=duration_s - speech_union_s,
+            overlap_ratio_recording=overlap_s / duration_s,
+            overlap_ratio_speech_union=overlap_s / speech_union_s,
+            speakers=speaker_activity,
+        ),
         context_samples_per_side=conditions,
+        blind_bss=dict(
+            num_sources=NUM_BSS_SOURCES,
+            random_seed=SEED,
+            context_samples_per_side=blind_context,
+            speaker_output_indices={
+                speaker: source_id for speaker, source_id in zip(SPEAKERS, blind_assignment)
+            },
+            unassigned_output_index=next(
+                source_id
+                for source_id in range(NUM_BSS_SOURCES)
+                if source_id not in blind_assignment
+            ),
+            assignment_metric="maximum mean full-recording SDR; same mapping used for overlap",
+        ),
         sdr_db=scores,
     )
     text = json.dumps(report, indent=2, allow_nan=False)
@@ -189,21 +395,43 @@ def main() -> None:
         f"Seed {SEED}; {len(turns)} turns in {SAMPLES / SR:.2f} s, "
         f"including {report['overlap_s']:.2f} s of overlap.",
         "",
-        f"SDR in dB. Padded GSS uses {conditions['enhanced_padded']} samples of silent context "
-        "per side. Improvements are relative to mic 0.",
+        "## Activity and overlap",
         "",
-        "| Region | Speaker | Mixture (mic 0) | GSS | Improvement | Padded GSS | Improvement |",
-        "|---|---|---:|---:|---:|---:|---:|",
+        "Ratios use the original silence-aware oracle, not the perturbed guides.",
+        "",
+        "| Denominator | Duration (s) | Overlap (s) | Overlap ratio |",
+        "|---|---:|---:|---:|",
+        f"| Recording | {duration_s:.2f} | {overlap_s:.2f} | {overlap_s / duration_s:.2%} |",
+        f"| Any speaker active (union) | {speech_union_s:.2f} | {overlap_s:.2f} "
+        f"| {overlap_s / speech_union_s:.2%} |",
+        *[
+            f"| Speaker {speaker} active | {row['speech_s']:.2f} | {overlap_s:.2f} "
+            f"| {row['overlap_ratio']:.2%} |"
+            for speaker, row in speaker_activity.items()
+        ],
+        "",
+        "## Separation SDR",
+        "",
+        f"SDR in dB. Padded GSS and blind BSS use {blind_context} samples of silent context "
+        "per side. Improvements are relative to mic 0. Blind BSS output indices are matched "
+        "to speakers by maximum mean full-recording SDR; that mapping is reused for overlap.",
+        "",
+        "| Region | Speaker | Mixture (mic 0) | GSS | Improvement | Padded GSS | Improvement "
+        "| Blind BSS | Improvement |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for region, rows in scores.items():
         for speaker, row in rows.items():
             lines.append(
                 f"| {region} | {speaker} | {row['mixture']:.2f} | {row['enhanced']:.2f} "
                 f"| {row['enhanced_improvement']:+.2f} | {row['enhanced_padded']:.2f} "
-                f"| {row['enhanced_padded_improvement']:+.2f} |"
+                f"| {row['enhanced_padded_improvement']:+.2f} | {row['blind_bss']:.2f} "
+                f"| {row['blind_bss_improvement']:+.2f} |"
             )
     (out / "scores.md").write_text("\n".join(lines) + "\n")
     print(text)
+    if args.perturb_diarization:
+        evaluate_perturbations(frontend, mix, refs, activity, estimates["enhanced_padded"], out)
 
 
 if __name__ == "__main__":

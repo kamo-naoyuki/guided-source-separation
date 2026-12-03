@@ -90,10 +90,16 @@ Markdown results table) in `gss_validation/`; generated files are gitignored.
 Mean SDR across the two speakers for the seed-42 recording
 ([per-speaker results](gss_validation/README.md#results)):
 
-| Evaluation region | Mixture (mic 0) | GSS, no context | GSS, 64 ms of silence per side |
-|---|---:|---:|---:|
-| Full recording (60.00 s) | 0.00 dB | 0.90 dB | 27.77 dB |
-| Overlap only (4.30 s) | 0.00 dB | 0.49 dB | 31.06 dB |
+| Evaluation region | Mixture (mic 0) | GSS, no context | GSS, 64 ms of silence per side | Blind BSS |
+|---|---:|---:|---:|---:|
+| Full recording (60.00 s) | 0.00 dB | 0.90 dB | 27.77 dB | 14.71 dB |
+| Overlap only (4.30 s) | 0.00 dB | 0.49 dB | 31.06 dB | 15.47 dB |
+
+See the [speaker overlap ratios](gss_validation/README.md#speaker-overlap-ratios)
+and [oracle diarization perturbation results](gss_validation/README.md#oracle-diarization-perturbation).
+Add `--perturb-diarization` to the command above to reproduce the boundary-jitter
+sweep. All runs also report overlap relative to the recording, active-speech
+union, and each speaker's activity in the generated JSON and Markdown.
 
 ## Usage
 
