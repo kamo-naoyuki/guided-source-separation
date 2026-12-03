@@ -6,11 +6,11 @@ From the repository root, with the project dependencies installed:
 PYTHONPATH=src python gss_validation/validate.py /path/to/LibriSpeech
 ```
 
-Pass the **parent of `dev-clean/`** (e.g. `./LibriSpeech`). The script runs on CPU,
-does not download anything, and writes all results beside itself. Rerunning
-overwrites the results; use `--out-dir DIR` to keep a separate run. Only the
-corpus is needed as input. The WAVs, RTTM, turn list and score reports are
-generated on each run and are ignored by Git in this directory.
+Pass the **parent of `dev-clean/`** (e.g. `./LibriSpeech`). The script runs on CPU
+without downloading data. By default the baseline results go beside the script;
+with `--musan /path/to/musan` they go into `musan_10db/` beside it instead.
+Rerunning overwrites that condition's results; `--out-dir DIR` sets the exact
+destination. WAVs, RTTMs, turn lists and score reports are generated locally.
 
 ## Results
 
@@ -52,37 +52,62 @@ as fractions in `activity_summary`; `scores.md` displays them as percentages.
 ### Oracle diarization perturbation
 
 ```bash
+# Baseline: nominal 35 dB synthetic microphone noise
 PYTHONPATH=src python gss_validation/validate.py /path/to/LibriSpeech --perturb-diarization
+# Same recording and guides with added MUSAN noise at +10 dB
+PYTHONPATH=src python gss_validation/validate.py /path/to/LibriSpeech \
+    --musan /path/to/musan --perturb-diarization
 ```
 
-This optional sweep perturbs **each contiguous oracle activity interval**,
+The question is **how much separation quality is retained when the timing of
+the activity guide is inaccurate**. This is an inference-time robustness test.
+The sweep perturbs **each contiguous oracle activity interval**,
 including the boundaries around internal pauses. Start and end offsets are
 independent, uniformly sampled on the 10 ms grid within the stated bounds.
 Clip endpoints to the recording, drop intervals with end <= start, and union
-overlapping intervals of the same speaker. Speaker labels are never swapped.
-The JSON report records dropped intervals and the fraction of changed
-speaker/activity frames for each trial.
+overlapping intervals of the same speaker. This is not a uniform shift of the
+whole track or a speaker-label swap.
 
-The mixture, clean references, GSS parameters and 64 ms context per side stay
-fixed. **Scoring always uses the original full recording and original 4.30 s
-overlap mask**, not an easier subset selected by a perturbed guide.
-Only the perturbation seed changes (42, 43, 44); the data seed stays 42.
-Values below are speaker-mean SDR, then mean +/- population std over three
-perturbation seeds. The standard deviation is not a confidence interval.
+Both noise conditions use the **same** references, three sets of jittered
+guides (seeds 42, 43, 44 at each magnitude), GSS settings, 64 ms of context
+per side, and original 4.30 s overlap mask. A changed label is one speaker's
+10 ms frame whose activity differs from its unperturbed value. The fraction
+is over all 12,000 speaker-frames, not just speech. SDR in dB is averaged
+over both speakers; `+/-` after a score is the population standard deviation
+across the three seeds, not a confidence interval.
 
-| Maximum boundary jitter | Full SDR (dB) | Change vs oracle (dB) | Original overlap SDR (dB) | Change vs oracle (dB) |
+| Maximum boundary jitter | Labels changed | Baseline: full SDR | Baseline: overlap SDR | MUSAN: full SDR | MUSAN: overlap SDR |
+|---|---:|---:|---:|---:|---:|
+| 0 (oracle) | 0.00% | 27.77 | 31.06 | 14.83 | 17.52 |
+| +/-50 ms | 1.86% | 27.63 +/- 0.04 | 30.86 +/- 0.06 | 14.83 +/- 0.00 | 17.51 +/- 0.01 |
+| +/-100 ms | 3.24% | 27.39 +/- 0.02 | 30.45 +/- 0.04 | 14.82 +/- 0.00 | 17.49 +/- 0.00 |
+| +/-200 ms | 5.73% | 27.20 +/- 0.04 | 30.18 +/- 0.06 | 14.81 +/- 0.01 | 17.48 +/- 0.01 |
+| +/-500 ms | 11.28% | 26.83 +/- 0.16 | 29.64 +/- 0.22 | 14.45 +/- 0.26 | 17.11 +/- 0.26 |
+| +/-1 s | 17.52% | 26.53 +/- 0.20 | 29.31 +/- 0.20 | 14.22 +/- 0.02 | 16.89 +/- 0.03 |
+| +/-2 s | 25.30% | 26.32 +/- 0.14 | 29.08 +/- 0.10 | 13.98 +/- 0.33 | 16.68 +/- 0.31 |
+| +/-5 s | 44.22% | 16.66 +/- 5.68 | 18.44 +/- 6.17 | 7.24 +/- 3.94 | 9.56 +/- 4.51 |
+
+With MUSAN, the mean full-recording SDR loss relative to the **same noisy
+mixture with oracle timing** was 0.85 dB at +/-2 s, versus 7.60 dB at +/-5 s.
+At +/-5 s, the noisy full-recording SDR ranged from 4.12 to 12.80 dB across
+seeds; the mean (7.24 dB) was below blind BSS on that mixture (9.28 dB).
+These bounds are not universal tolerances: this is one conversation and one
+noise excerpt. The JSON reports give the per-trial scores and dropped intervals.
+
+### MUSAN noise condition
+
+The second command above adds the first 60 s of **`noise/free-sound/noise-free-sound-0030.wav`**
+from [MUSAN](https://www.openslr.org/17/), listed as background noise in the
+Free Sound subset (marked public domain). Noise at mic 1 is the same waveform
+delayed by one sample at gain 0.95. At mic 0 the RMS of the **sum of the two
+clean speakers** divided by the RMS of the **added MUSAN component** is +10 dB
+over the full recording. The baseline's microphone noise is retained, and
+neither reference waveforms nor oracle activity are changed.
+
+| Scored region | Mic 0 mixture | GSS, no context | Padded oracle GSS | Blind BSS |
 |---|---:|---:|---:|---:|
-| 0 ms (oracle) | 27.77 | 0.00 | 31.06 | 0.00 |
-| +/-50 ms | 27.63 +/- 0.04 | -0.13 | 30.86 +/- 0.06 | -0.20 |
-| +/-100 ms | 27.39 +/- 0.02 | -0.38 | 30.45 +/- 0.04 | -0.61 |
-| +/-200 ms | 27.20 +/- 0.04 | -0.56 | 30.18 +/- 0.06 | -0.88 |
-| +/-500 ms | 26.83 +/- 0.16 | -0.94 | 29.64 +/- 0.22 | -1.42 |
-
-For this recording, boundary noise **reduces**, rather than improves, SDR
-relative to the oracle. Even at +/-500 ms, mean SDR remains about 12.12 dB
-above blind BSS over the full recording (14.71 dB), and 14.17 dB above it on
-overlap (15.47 dB). This measures boundary-timing errors only, not wrong
-speaker labels, missing speakers, or robustness across recordings.
+| Full recording (60.00 s) | -0.81 dB | -0.06 dB | 14.83 dB | 9.28 dB |
+| Original overlap (4.30 s) | -0.37 dB | 0.26 dB | 17.52 dB | 11.02 dB |
 
 ## What is measured
 

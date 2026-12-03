@@ -18,6 +18,8 @@ SAMPLES = 60 * SR
 SPEAKERS = ("1272", "1462")
 SEED = 42
 NUM_BSS_SOURCES = len(SPEAKERS) + 1
+MUSAN_BACKGROUND = Path("noise/free-sound/noise-free-sound-0030.wav")
+MUSAN_SNR_DB = 10
 
 
 def speech_frames(frames: np.ndarray) -> np.ndarray:
@@ -91,6 +93,25 @@ def simulate(root: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict[
     mix += rng.normal(0, noise_rms, mix.shape).astype(np.float32)
     gain = 0.9 / max(np.abs(mix).max(), np.abs(refs).max())
     return mix * gain, refs * gain, activity, turns
+
+
+def add_musan_background(root: Path, mix: np.ndarray, refs: np.ndarray) -> np.ndarray:
+    path = root / MUSAN_BACKGROUND
+    with sf.SoundFile(path) as f:
+        if f.samplerate != SR or f.channels != 1 or len(f) < mix.shape[1]:
+            raise ValueError(
+                f"Expected mono {SR} Hz noise with at least {mix.shape[1]} samples: {path}"
+            )
+        noise = f.read(mix.shape[1], dtype="float32")
+    noise_rms = np.sqrt(np.mean(noise.astype(np.float64) ** 2))
+    if not np.isfinite(noise_rms) or noise_rms == 0:
+        raise ValueError(f"Nonfinite or silent MUSAN background: {path}")
+    speech_rms = np.sqrt(np.mean(refs.sum(axis=0, dtype=np.float64) ** 2))
+    noise *= speech_rms / noise_rms * 10 ** (-MUSAN_SNR_DB / 20)
+    noisy = mix.copy()
+    noisy[0] += noise
+    noisy[1, 1:] += 0.95 * noise[:-1]
+    return noisy
 
 
 def write_rttm(path: Path, activity: np.ndarray) -> None:
@@ -181,6 +202,7 @@ def evaluate_perturbations(
     activity: np.ndarray,
     oracle_estimate: np.ndarray,
     out: Path,
+    noise_condition: str,
 ) -> None:
     # Evaluation regions always come from the original oracle, never the noisy guide.
     regions = {"full": np.ones(mix.shape[1], dtype=bool), "overlap": activity.all(0).repeat(FRAME)}
@@ -198,7 +220,9 @@ def evaluate_perturbations(
     trials = []
     summary = {}
     lines = [
-        "# Oracle diarization boundary jitter",
+        "# GSS robustness to diarization timing errors",
+        "",
+        noise_condition,
         "",
         f"Fixed {mix.shape[1] / SR:.2f} s mixture and original "
         f"{regions['overlap'].sum() / SR:.2f} s overlap evaluation region. "
@@ -209,16 +233,19 @@ def evaluate_perturbations(
         "overlaps. Scores are speaker-mean SDR in dB, averaged over seeds 42, 43, 44. "
         "Std is population standard deviation over these three trials, not a confidence interval.",
         "",
-        "| Maximum jitter | Full SDR (mean +/- std) | Change vs oracle | "
+        "| Maximum jitter | Activity labels changed | Full SDR (mean +/- std) | Change vs oracle | "
         "Original overlap SDR (mean +/- std) | Change vs oracle |",
-        "|---|---:|---:|---:|---:|",
-        f"| 0 ms (oracle) | {baseline_means['full']:.2f} | 0.00 | "
+        "|---|---:|---:|---:|---:|---:|",
+        f"| 0 ms (oracle) | 0.00% | {baseline_means['full']:.2f} | 0.00 | "
         f"{baseline_means['overlap']:.2f} | 0.00 |",
     ]
-    for max_shift_ms in (50, 100, 200, 500):
+    for max_shift_ms in (50, 100, 200, 500, 1000, 2000, 5000):
         means: dict[str, list[float]] = {region: [] for region in regions}
+        changed_fractions = []
         for seed in seeds:
             perturbed, dropped = perturb_activity(activity, max_shift_ms, seed)
+            changed_fraction = float(np.mean(perturbed != activity))
+            changed_fractions.append(changed_fraction)
             name = f"perturbed_{max_shift_ms}ms_seed{seed}"
             write_rttm(out / f"{name}.rttm", perturbed)
             estimates = separate(
@@ -245,7 +272,7 @@ def evaluate_perturbations(
                     max_shift_ms=max_shift_ms,
                     seed=seed,
                     dropped_intervals=dropped,
-                    changed_activity_fraction=float(np.mean(perturbed != activity)),
+                    changed_activity_fraction=changed_fraction,
                     sdr_db=scores,
                 )
             )
@@ -260,12 +287,14 @@ def evaluate_perturbations(
         summary[str(max_shift_ms)] = stats
         full, overlap = stats["full"], stats["overlap"]
         lines.append(
-            f"| +/-{max_shift_ms} ms | {full['mean']:.2f} +/- {full['std']:.2f} "
+            f"| +/-{max_shift_ms} ms | {np.mean(changed_fractions):.2%} "
+            f"| {full['mean']:.2f} +/- {full['std']:.2f} "
             f"| {full['delta_vs_oracle']:+.2f} | {overlap['mean']:.2f} +/- {overlap['std']:.2f} "
             f"| {overlap['delta_vs_oracle']:+.2f} |"
         )
     report = dict(
         data_seed=SEED,
+        noise_condition=noise_condition,
         perturbation_seeds=seeds,
         context_samples_per_side=frontend.fft_length,
         overlap_s=float(regions["overlap"].sum() / SR),
@@ -285,17 +314,28 @@ def evaluate_perturbations(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("librispeech", type=Path, help="LibriSpeech root containing dev-clean/")
-    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent)
+    parser.add_argument("--out-dir", type=Path, help="Override the condition's output directory")
+    parser.add_argument(
+        "--musan", type=Path, help="MUSAN root: add a fixed +10 dB environmental noise condition"
+    )
     parser.add_argument(
         "--perturb-diarization",
         action="store_true",
-        help="Also evaluate +/-50/100/200/500 ms oracle boundary jitter with three seeds",
+        help="Measure GSS robustness to oracle boundary jitter from +/-50 ms to +/-5 s (three seeds)",
     )
     args = parser.parse_args()
-    out = args.out_dir
+    base = Path(__file__).resolve().parent
+    out = args.out_dir or (base / "musan_10db" if args.musan else base)
     out.mkdir(parents=True, exist_ok=True)
 
     mix, refs, activity, turns = simulate(args.librispeech)
+    noise_condition = "Baseline: synthetic microphone noise only (nominal 35 dB SNR)."
+    if args.musan:
+        mix = add_musan_background(args.musan, mix, refs)
+        noise_condition = (
+            f"MUSAN {MUSAN_BACKGROUND} at +{MUSAN_SNR_DB} dB speech-to-added-noise ratio on mic 0; "
+            "the baseline microphone noise is retained."
+        )
     overlap = activity.all(axis=0).repeat(FRAME)
     if not overlap.any() or not (activity.sum(axis=0) == 1).any():
         raise ValueError("The simulation must contain both overlapped and single-speaker speech")
@@ -359,6 +399,7 @@ def main() -> None:
         scores[region] = rows
     report = dict(
         seed=SEED,
+        noise_condition=noise_condition,
         sample_rate=SR,
         duration_s=duration_s,
         overlap_s=overlap_s,
@@ -391,6 +432,8 @@ def main() -> None:
     (out / "scores.json").write_text(text + "\n")
     lines = [
         "# Two-speaker GSS results",
+        "",
+        noise_condition,
         "",
         f"Seed {SEED}; {len(turns)} turns in {SAMPLES / SR:.2f} s, "
         f"including {report['overlap_s']:.2f} s of overlap.",
@@ -431,7 +474,9 @@ def main() -> None:
     (out / "scores.md").write_text("\n".join(lines) + "\n")
     print(text)
     if args.perturb_diarization:
-        evaluate_perturbations(frontend, mix, refs, activity, estimates["enhanced_padded"], out)
+        evaluate_perturbations(
+            frontend, mix, refs, activity, estimates["enhanced_padded"], out, noise_condition
+        )
 
 
 if __name__ == "__main__":

@@ -2,8 +2,15 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import soundfile as sf
 
-from gss_validation.validate import match_blind_sources, perturb_activity
+from gss_validation.validate import (
+    MUSAN_BACKGROUND,
+    SR,
+    add_musan_background,
+    match_blind_sources,
+    perturb_activity,
+)
 
 
 def test_match_blind_sources_finds_unique_output_per_reference():
@@ -57,3 +64,19 @@ def test_jitter_is_seeded_and_rejects_off_grid_shift():
     assert not np.array_equal(first, other)
     with pytest.raises(ValueError, match="nonnegative multiple"):
         perturb_activity(activity, 15, 42)
+
+
+def test_musan_snr_uses_clean_speech_and_adds_spatial_noise(tmp_path):
+    path = tmp_path / MUSAN_BACKGROUND
+    path.parent.mkdir(parents=True)
+    rng = np.random.default_rng(42)
+    refs = rng.normal(0, 0.1, (2, 1600)).astype(np.float32)
+    mix = rng.normal(0, 0.3, refs.shape).astype(np.float32)
+    sf.write(path, rng.standard_normal(2000), SR, subtype="FLOAT")
+    before = mix.copy()
+    added = add_musan_background(tmp_path, mix, refs) - before
+    np.testing.assert_array_equal(mix, before)
+    ratio_db = 20 * np.log10(np.linalg.norm(refs.sum(0)) / np.linalg.norm(added[0]))
+    assert ratio_db == pytest.approx(10, abs=1e-5)
+    assert added[1, 0] == 0
+    np.testing.assert_allclose(added[1, 1:], 0.95 * added[0, :-1], atol=1e-7)
