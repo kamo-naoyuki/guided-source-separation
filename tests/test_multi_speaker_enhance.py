@@ -208,6 +208,24 @@ class TestMultiSpeakerEnhance:
         for output in result:
             assert output.shape[-1] == expected_samples
 
+    @pytest.mark.parametrize("context", [0, 200])
+    def test_short_left_context_keeps_masks(
+        self, gss_instance, dummy_audio, dummy_activity, context
+    ):
+        """Context shorter than one STFT frame must not zero any mask frame."""
+        result = gss_instance.enhance(
+            audio=dummy_audio,
+            activity=dummy_activity,
+            speaker_id=0,
+            left_context=context,
+            num_chunks=1,
+            return_dict=True,
+        )
+
+        assert isinstance(result, dict)
+        frame_has_mask = result["masks"].abs().amax(dim=(0, 1)) > 0
+        assert frame_has_mask.all()
+
     def test_single_vs_multi_speaker_consistency(self, gss_instance, dummy_audio, dummy_activity):
         """Test that single speaker processing is consistent in single vs multi mode."""
         # Process speaker 0 as single speaker

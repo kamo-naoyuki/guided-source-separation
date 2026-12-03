@@ -48,9 +48,10 @@ logger = logging.getLogger(__name__)
 
 
 def samples_to_frames(samples: int, fft_length: int, hop_length: int) -> int:
-    """Convert number of audio samples to STFT frame count."""
+    """Convert number of audio samples to STFT frame count (never negative)."""
     frames = (samples - fft_length + hop_length) / hop_length
-    return int(frames)
+    # Fewer samples than one frame must give 0, not a negative slice index.
+    return max(0, int(frames))
 
 
 def activity_time_to_timefreq(
