@@ -74,6 +74,19 @@ python examples/separate_speakers.py --device cpu --out-dir /tmp/gss_out
 python examples/tensor_backprop.py --device cpu
 ```
 
+### GSS validation experiment
+
+The reproducible LibriSpeech two-speaker simulation, GSS run, and SDR evaluation
+are documented in [`gss_validation/README.md`](gss_validation/README.md). Run it
+with a LibriSpeech root containing `dev-clean/`:
+
+```bash
+PYTHONPATH=src python gss_validation/validate.py /path/to/LibriSpeech
+```
+
+The script generates the audio, oracle RTTM, and SDR reports (including a
+Markdown results table) in `gss_validation/`; generated files are gitignored.
+
 ## Usage
 
 ### Guided Enhancement
