@@ -206,6 +206,18 @@ def _append_garbage_activity_class(
     return torch.cat((activity, garbage), dim=1)
 
 
+def _build_blind_activity(
+    num_sources: int,
+    num_samples: int,
+    random_seed: Optional[int] = None,
+) -> np.ndarray:
+    """Build a per-frame random initialization that breaks source symmetry."""
+    rng = np.random.default_rng(random_seed)
+    activity = rng.random((num_sources, num_samples), dtype=np.float32)
+    activity /= np.sum(activity, axis=0, keepdims=True)
+    return activity
+
+
 def _to_sample_index(value: Union[int, float], sample_rate: int, unit: str) -> int:
     """Convert a time/sample index to integer sample index."""
     if unit == "samples":
@@ -1358,10 +1370,11 @@ class GSS:
         num_sources: int,
         left_context: int = 0,
         right_context: int = 0,
+        random_seed: Optional[int] = None,
     ) -> Dict[str, torch.Tensor]:
         """Enhance multi-channel audio without speaker activity guidance (blind BSS).
 
-        Performs blind source separation using uniform activity assumption across
+        Performs blind source separation using random activity initialization across
         all sources, returning statistics for external classification (speech vs noise).
 
         Parameters
@@ -1369,11 +1382,14 @@ class GSS:
         audio : np.ndarray or torch.Tensor, shape (channels, samples)
             Multi-channel waveform (float32 recommended).
         num_sources : int
-            Total number of sources (speakers + noise). Activity is initialized uniformly.
+            Total number of sources (speakers + noise). Activity is initialized with
+            per-frame random values to break the EM source symmetry.
         left_context : int
             Number of leading samples that are context (will be dropped).
         right_context : int
             Number of trailing context samples (will be dropped).
+        random_seed : int or None
+            Seed for the blind-BSS initialization. Set this for reproducible results.
 
         Returns
         -------
@@ -1388,8 +1404,8 @@ class GSS:
         if num_sources <= 0:
             raise ValueError("num_sources must be positive")
         num_samples = audio.shape[-1]
-        # Create uniform activity for all sources
-        activity = np.ones((num_sources, num_samples), dtype=np.float32) / num_sources
+        # A perfectly uniform initialization preserves EM source symmetry.
+        activity = _build_blind_activity(num_sources, num_samples, random_seed)
 
         # Beamform every source; masks and statistics contain all sources.
         result = self.enhance(
@@ -1403,6 +1419,7 @@ class GSS:
         )
 
         # Return full result dict including enhanced audio and statistics
+        assert isinstance(result, dict), "enhance() must return a dict when return_dict=True"
         result_dict = cast(Dict[str, Any], result)
         audio_output = result_dict["audio"]
         if isinstance(audio_output, list):
@@ -1419,10 +1436,11 @@ class GSS:
         speaker_id: int = 0,
         left_context: int = 0,
         right_context: int = 0,
+        random_seed: Optional[int] = None,
     ) -> Dict[str, torch.Tensor]:
         """Blind source separation using enhance_auto() with OOM-aware chunking.
 
-        Performs blind source separation using uniform activity assumption,
+        Performs blind source separation using random activity initialization,
         with automatic out-of-memory handling via enhance_auto()'s retry logic.
 
         Parameters
@@ -1430,7 +1448,8 @@ class GSS:
         audio : np.ndarray or torch.Tensor, shape (channels, samples)
             Multi-channel waveform (float32 recommended).
         num_sources : int
-            Total number of sources (speakers + noise). Activity is initialized uniformly.
+            Total number of sources (speakers + noise). Activity is initialized with
+            per-frame random values to break the EM source symmetry.
         speaker_id : int
             Retained for API compatibility. Not used for blind BSS; all sources
             are enhanced.
@@ -1438,6 +1457,8 @@ class GSS:
             Number of leading samples that are context (will be dropped).
         right_context : int
             Number of trailing context samples (will be dropped).
+        random_seed : int or None
+            Seed for the blind-BSS initialization. Set this for reproducible results.
 
         Returns
         -------
@@ -1454,8 +1475,8 @@ class GSS:
             raise ValueError("num_sources must be positive")
         num_samples = audio.shape[-1]
 
-        # Create uniform activity for all sources
-        activity = np.ones((num_sources, num_samples), dtype=np.float32) / num_sources
+        # A perfectly uniform initialization preserves EM source symmetry.
+        activity = _build_blind_activity(num_sources, num_samples, random_seed)
 
         # Beamform every source using enhance_auto() for OOM-aware chunking.
         result = self.enhance_auto(
@@ -1469,6 +1490,7 @@ class GSS:
         )
 
         # Return full result dict including enhanced audio and statistics
+        assert isinstance(result, dict), "enhance_auto() must return a dict when return_dict=True"
         result_dict = cast(Dict[str, Any], result)
         audio_output = result_dict["audio"]
         if isinstance(audio_output, list):

@@ -194,15 +194,16 @@ for item in segments:
 ### Blind Source Separation
 
 When speaker activity annotations are unavailable, use **blind BSS mode** to separate all
-sources using a uniform activity assumption. The method cannot internally distinguish
+sources using a randomized activity initialization that breaks the EM source symmetry.
+The method cannot internally distinguish
 speakers from noise, so external classification based on statistical properties is recommended.
 
 ```python
 # Basic blind BSS with fixed num_sources
-result = frontend.enhance_unguided(audio, num_sources=3)
+result = frontend.enhance_unguided(audio, num_sources=3, random_seed=0)
 
 # Blind BSS with automatic OOM retry (recommended for large audio)
-result = frontend.enhance_unguided_auto(audio, num_sources=3)
+result = frontend.enhance_unguided_auto(audio, num_sources=3, random_seed=0)
 
 # Both return a dict with enhanced audio and statistical properties:
 audio_separated = result['audio']          # separated audio (num_sources, samples)
@@ -866,11 +867,13 @@ falls back to per-stage CPU execution (dereverb / GSS / beamforming individually
 
 ### `GSS.enhance_unguided(audio, num_sources, left_context=0, right_context=0, ...)`
 
-Blind source separation without speaker activity guidance. Uses uniform activity
-assumption across all sources, making it suitable when diarization is unavailable.
+Blind source separation without speaker activity guidance. Uses per-frame random
+activity initialization to break the EM source symmetry, making it suitable when
+diarization is unavailable.
 
 - **`audio`** — `(channels, samples)` float32 `numpy.ndarray` or `torch.Tensor`
 - **`num_sources`** — number of sources to separate (default: `num_channels + 1`)
+- **`random_seed`** — optional seed for reproducible random initialization
 - **Returns** — dict with keys:
   - `'audio'`: separated audio `(num_sources, samples)` same type as input
   - `'masks'`: time-frequency masks `(num_sources, freq, frames)` in [0, 1]
@@ -891,6 +894,7 @@ Recommended for large audio files.
 
 - **`audio`** — `(channels, samples)` float32 `numpy.ndarray` or `torch.Tensor`
 - **`num_sources`** — number of sources to separate
+- **`random_seed`** — optional seed for reproducible random initialization
 - **Returns** — dict with same keys as `enhance_unguided()`: `'audio'`, `'masks'`,
   `'eigenvalues'`, `'mahalanobis'`, `'occupancy'`, `'temporal_variance'`, `'condition_number'`
 

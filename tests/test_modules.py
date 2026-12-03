@@ -1441,6 +1441,16 @@ class TestGSSStandaloneAPIs:
         assert masks.shape[1] == F
         assert masks.ndim == 3
 
+    def test_enhance_unguided_random_initialization(self, frontend):
+        """Random initialization breaks EM symmetry and remains reproducible."""
+        rng = np.random.default_rng(42)
+        audio = rng.standard_normal((N_CHANNELS, N_SAMPLES)).astype(np.float32)
+        result_a = frontend.enhance_unguided(audio, num_sources=N_SPEAKERS, random_seed=7)
+        result_b = frontend.enhance_unguided(audio, num_sources=N_SPEAKERS, random_seed=7)
+
+        assert not np.allclose(result_a["masks"], result_a["masks"][:1])
+        np.testing.assert_allclose(result_a["masks"], result_b["masks"])
+
     def test_enhance_unguided_masks_in_range(self, frontend):
         """Test that masks are in [0, 1]."""
         rng = np.random.default_rng(42)
