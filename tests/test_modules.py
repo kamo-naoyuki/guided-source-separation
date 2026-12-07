@@ -23,6 +23,7 @@ Run with:
 """
 
 import math
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -32,6 +33,7 @@ import gss_frontend._frontend as frontend_module
 from gss_frontend import GSS
 from gss_frontend._frontend import (
     _build_activity_from_diarization,
+    _load_audio_channels,
     _load_diarization_segments,
     _load_uem_regions,
     activity_time_to_timefreq,
@@ -45,6 +47,7 @@ from gss_frontend._modules import (
     ParametricMultichannelWienerFilter,
     SpectrogramToAudio,
     db2mag,
+    linalg_solve,
     make_seq_mask_like,
 )
 
@@ -102,6 +105,31 @@ class TestUtilities:
 
     def test_db2mag_negative(self):
         assert db2mag(-20) == pytest.approx(0.1)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_linalg_solve_avoids_magma_on_cuda(self, monkeypatch):
+        backends = []
+        original_solve = torch.linalg.solve
+
+        def recording_solve(A, B):
+            backends.append(torch.backends.cuda.preferred_linalg_library())
+            return original_solve(A, B)
+
+        monkeypatch.setattr(torch.linalg, "solve", recording_solve)
+        A = 2 * torch.eye(35, dtype=torch.complex128, device="cuda").expand(4, 35, 35)
+        B = torch.randn(4, 35, 35, dtype=torch.complex128, device="cuda")
+        default = torch._C._LinalgBackend.Default
+
+        torch.testing.assert_close(linalg_solve(A, B), B / 2)
+        assert backends == [torch._C._LinalgBackend.Cusolver]
+        assert torch.backends.cuda.preferred_linalg_library() == default
+
+        torch.backends.cuda.preferred_linalg_library("magma")
+        try:
+            linalg_solve(A, B)
+        finally:
+            torch.backends.cuda.preferred_linalg_library("default")
+        assert backends[-1] == torch._C._LinalgBackend.Magma
 
     def test_make_seq_mask_like_shape(self):
         like = torch.zeros(2, 3, 10)
@@ -195,6 +223,23 @@ class TestDiarizationHelpers:
         assert segments[0]["speaker"] == "spk1"
         assert segments[0]["session_id"] == "sessionA"
         assert segments[1]["speaker"] == "spk2"
+
+    def test_load_diarization_segments_real_rttm_filters_session(self, tmp_path):
+        rttm = tmp_path / "multi.rttm"
+        rttm.write_text(
+            "SPEAKER S28 1 1.000 2.000 <NA> <NA> spk1 <NA> <NA>\n"
+            "SPEAKER S29 1 0.500 1.000 <NA> <NA> spk9 <NA> <NA>\n"
+            "SPEAKER S28 1 0.250 0.500 <NA> <NA> spk2 <NA> <NA>\n"
+        )
+
+        segments = _load_diarization_segments(diarization=str(rttm), session_id="S28")
+
+        assert [(s["session_id"], s["speaker"]) for s in segments] == [
+            ("S28", "spk2"),
+            ("S28", "spk1"),
+        ]
+        assert segments[1]["start"] == pytest.approx(1.0)
+        assert segments[1]["end"] == pytest.approx(3.0)
 
     def test_load_diarization_segments_multi_file_concat(self, monkeypatch):
         class _FakeMeetevalIO:
@@ -711,6 +756,36 @@ class TestDiarizationHelpers:
         assert len(outputs) == 1
         assert len(calls) == 1
 
+    @pytest.mark.parametrize("channel_length_mode", ["trim", "pad"])
+    def test_load_audio_channels_multi_file_keeps_one_copy(self, monkeypatch, channel_length_mode):
+        num_files, num_samples = 8, 200_000
+        lengths = [num_samples - (idx % 2) for idx in range(num_files)]
+        target_len = min(lengths) if channel_length_mode == "trim" else max(lengths)
+        sources = {
+            f"ch{idx}.wav": torch.full((1, length), float(idx), dtype=torch.float32)
+            for idx, length in enumerate(lengths)
+        }
+        monkeypatch.setattr("torchaudio.load", lambda path: (sources[path], SAMPLE_RATE))
+
+        tracemalloc.start()
+        try:
+            audio, sample_rate = _load_audio_channels(
+                list(sources), channel_length_mode=channel_length_mode
+            )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert sample_rate == SAMPLE_RATE
+        assert audio.dtype == np.float32
+        assert audio.shape == (num_files, target_len)
+        for idx, length in enumerate(lengths):
+            np.testing.assert_array_equal(audio[idx, : min(length, target_len)], idx)
+            np.testing.assert_array_equal(audio[idx, length:], 0.0)
+        # Decoded files are reused; only the stacked output (and, in pad mode,
+        # the padded copies of the shorter channels) is allocated.
+        assert peak < 2 * audio.nbytes
+
     def test_enhance_from_diarization_multi_file_audio_error_mode(self, monkeypatch):
         frontend = GSS(device="cpu")
 
@@ -1149,20 +1224,21 @@ class TestGSSEnhance:
         enhanced = frontend.enhance(audio, activity, speaker_id=0)
         assert not np.any(np.isnan(enhanced))
 
-    def test_output_length_matches_input_minus_context(self, frontend):
+    @pytest.mark.parametrize("method", ["enhance", "enhance_auto"])
+    def test_output_length_matches_input_minus_context(self, frontend, method):
+        """Every segment sample is kept, also when the input is not a multiple of the hop."""
         audio, activity = self._make_inputs()
+        num_samples = N_SAMPLES - 71  # 57 samples past the last full hop
         left_ctx = 1600  # 0.1 s
-        right_ctx = 1600
-        enhanced = frontend.enhance(
-            audio,
-            activity,
-            speaker_id=0,
-            left_context=left_ctx,
-            right_context=right_ctx,
-        )
-        expected_len = N_SAMPLES - left_ctx - right_ctx
-        # Allow slight STFT-reconstruction offset
-        assert abs(len(enhanced) - expected_len) <= HOP_LENGTH
+        for segment_len in (1600, 40):
+            enhanced = getattr(frontend, method)(
+                audio[:, :num_samples],
+                activity[:, :num_samples],
+                speaker_id=0,
+                left_context=left_ctx,
+                right_context=num_samples - left_ctx - segment_len,
+            )
+            assert len(enhanced) == segment_len
 
     def test_different_speaker_ids_differ(self, frontend):
         """Enhancing different target speakers should give different results."""

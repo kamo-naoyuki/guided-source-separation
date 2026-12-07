@@ -19,11 +19,15 @@ dependencies = [
 gss-enhance = "gss_frontend._cli:main"
 gss-diarize = "gss_frontend._diarization_cli:main"
 gss-embed = "gss_frontend._embed_cli:main"
+gss-asr = "gss_frontend._asr_cli:main"
 
 [project.optional-dependencies]
 diarization = [
     "pyannote.audio",
     "dover-lap",
+]
+asr = [
+    "openai-whisper",
 ]
 
 [tool.setuptools.packages.find]

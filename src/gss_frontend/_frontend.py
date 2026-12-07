@@ -389,7 +389,8 @@ def _segment_to_dict(segment: Any, default_session: Optional[str] = None) -> Dic
     end = _get(("end", "end_time", "stop"))
     duration = _get(("duration", "dur"))
     speaker = _get(("speaker", "speaker_id", "label"))
-    session_id = _get(("session_id", "recording_id", "file_id", "example_id"))
+    # meeteval's RTTMLine stores the session in ``filename``.
+    session_id = _get(("session_id", "recording_id", "file_id", "example_id", "filename"))
 
     if end is None and start is not None and duration is not None:
         end = float(start) + float(duration)
@@ -751,6 +752,18 @@ def _apply_channel_offsets(
     return shifted
 
 
+def _stack_channels(channels: List[np.ndarray]) -> np.ndarray:
+    """Stack equal-length 1-D channels into a ``float32`` array of shape ``(C, T)``.
+
+    Consumes ``channels``: each entry is released right after it is copied so
+    that long multi-channel recordings are not held twice in host memory.
+    """
+    audio = np.empty((len(channels), channels[0].shape[-1]), dtype=np.float32)
+    for idx in range(len(channels) - 1, -1, -1):
+        audio[idx] = channels.pop()
+    return audio
+
+
 def _load_audio_channels(
     audio_path: Union[str, Sequence[str]],
     channel_length_mode: str = "error",
@@ -786,17 +799,20 @@ def _load_audio_channels(
 
     if isinstance(audio_path, str):
         audio_t, sample_rate = torchaudio.load(audio_path)
-        channels_list = [ch.numpy().astype(np.float32) for ch in audio_t]
+        audio_np = np.ascontiguousarray(audio_t.numpy(), dtype=np.float32)
+        del audio_t
+        if channel_offsets is None:
+            return audio_np, int(sample_rate)
+        channels_list = list(audio_np)
+        del audio_np
+        channels_list = _apply_channel_offsets(
+            channels=channels_list,
+            channel_offsets=channel_offsets,
+            sample_rate=int(sample_rate),
+            channel_offset_unit=channel_offset_unit,
+        )
         channels_list = _match_channel_lengths(channels_list, channel_length_mode)
-        if channel_offsets is not None:
-            channels_list = _apply_channel_offsets(
-                channels=channels_list,
-                channel_offsets=channel_offsets,
-                sample_rate=int(sample_rate),
-                channel_offset_unit=channel_offset_unit,
-            )
-            channels_list = _match_channel_lengths(channels_list, channel_length_mode)
-        return np.stack(channels_list, axis=0), int(sample_rate)
+        return _stack_channels(channels_list), int(sample_rate)
 
     if not isinstance(audio_path, Sequence) or isinstance(audio_path, (bytes, bytearray)):
         raise TypeError("audio_path must be str or a sequence of file paths.")
@@ -812,7 +828,8 @@ def _load_audio_channels(
         if not isinstance(path, str):
             raise TypeError("audio_path entries must be file path strings.")
         wav_t, sr = torchaudio.load(path)
-        wav = wav_t.numpy().astype(np.float32)
+        wav = wav_t.numpy().astype(np.float32, copy=False)
+        del wav_t
         if sample_rate_val is None:
             sample_rate_val = int(sr)
         elif int(sr) != sample_rate_val:
@@ -835,8 +852,7 @@ def _load_audio_channels(
         )
         channels = _match_channel_lengths(channels, channel_length_mode)
 
-    audio = np.stack(channels, axis=0).astype(np.float32)
-    return audio, sample_rate_val
+    return _stack_channels(channels), sample_rate_val
 
 
 def _build_activity_from_diarization(
@@ -2065,8 +2081,11 @@ class GSS:
 
             target_enc = torch.concatenate(target_chunks, dim=-2)
 
-            # Synthesis transform → waveform
-            target, _ = self.synthesis(input=target_enc)  # (1, num_channels, samples)
+            # Synthesis transform → waveform with the input's length, so that dropping the
+            # context in samples keeps exactly the segment
+            target, _ = self.synthesis(
+                input=target_enc, length=audio.size(-1)
+            )  # (1, num_channels, samples)
 
             # Extract output based on MIMO mode
             if self.mc.filter.is_mimo:

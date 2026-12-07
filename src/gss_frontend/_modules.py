@@ -44,6 +44,30 @@ def db2mag(db: float) -> float:
     return 10 ** (db / 20)
 
 
+def linalg_solve(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    """``torch.linalg.solve`` that avoids MAGMA on CUDA.
+
+    With the default backend heuristic, PyTorch sends batched LU of matrices larger
+    than 16x16 (e.g. 35-channel spatial covariances) to MAGMA. MAGMA allocates GPU
+    memory outside PyTorch's caching allocator and, when that fails, can abort the
+    process (``magma_queue::setup_ptrArray`` assertion), so the OOM fallback in
+    ``GSS.enhance_auto`` never runs. cuSOLVER/cuBLAS does not have this problem.
+    An explicitly chosen backend (``torch.backends.cuda.preferred_linalg_library``)
+    is respected.
+    """
+    X: torch.Tensor
+    previous = torch.backends.cuda.preferred_linalg_library()
+    if A.device.type != "cuda" or previous != torch._C._LinalgBackend.Default:
+        X = torch.linalg.solve(A, B)
+        return X
+    torch.backends.cuda.preferred_linalg_library("cusolver")
+    try:
+        X = torch.linalg.solve(A, B)
+    finally:
+        torch.backends.cuda.preferred_linalg_library(previous)
+    return X
+
+
 def make_seq_mask_like(
     lengths: torch.Tensor,
     like: torch.Tensor,
@@ -148,13 +172,20 @@ class SpectrogramToAudio(torch.nn.Module):
         self,
         input: torch.Tensor,
         input_length: Optional[torch.Tensor] = None,
+        length: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run the inverse STFT.
+
+        ``length`` sets the number of output samples (normally the length of the analyzed
+        waveform); without it the output ends at the last frame center, up to ``hop_length - 1``
+        samples short.
+        """
         B, F, N = input.size(0), input.size(-2), input.size(-1)
         assert F == self.F, f"Number of subbands F={F} does not match self.F={self.F}"
         input = input.view(B, -1, F, N)
 
         with torch.amp.autocast("cuda", enabled=False):
-            output = self.istft(input.to(torch.complex64))  # (B, C, T)
+            output = self.istft(input.to(torch.complex64), length)  # (B, C, T)
 
         if input_length is not None:
             output_length = (input_length - 1) * self.istft.hop_length
@@ -401,7 +432,7 @@ class WPEFilter(torch.nn.Module):
 
         if fail:
             logger.warning("Cholesky failed, falling back to linalg.solve")
-            G = torch.linalg.solve(Q, R)
+            G = linalg_solve(Q, R)
 
         G = G.reshape(B, F, C, filter_length, C)
         G = G.permute(0, 4, 1, 2, 3)
@@ -665,14 +696,14 @@ class ParametricMultichannelWienerFilter(torch.nn.Module):
             if self.rank == "one":
                 if self.diag_reg:
                     psd_n = self.apply_diag_reg(psd_n)
-                W = torch.linalg.solve(psd_n, psd_s)
+                W = linalg_solve(psd_n, psd_s)
                 lam = self.trace(W, keepdim=True).real
                 W = W / (self.beta + lam + self.eps)
             elif self.rank == "full":
                 psd_sn = psd_s + self.beta * psd_n
                 if self.diag_reg:
                     psd_sn = self.apply_diag_reg(psd_sn)
-                W = torch.linalg.solve(psd_sn, psd_s)
+                W = linalg_solve(psd_sn, psd_s)
             else:
                 raise RuntimeError(f"Unexpected rank '{self.rank}'")
 

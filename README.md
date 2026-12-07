@@ -47,8 +47,9 @@ No NeMo dependency required. All necessary modules are bundled in `src/gss_front
 Optional
 
 ```
-pyannote  # for diarization
-dover-lap # for combining diarization results
+pyannote.audio  # for diarization (gss-diarize)
+dover-lap       # for combining diarization results
+openai-whisper  # for ASR on enhanced segments (gss-asr)
 ```
 
 ## Installation
@@ -58,6 +59,9 @@ pip install -e .
 
 # For diarization support (pyannote + dover-lap)
 pip install -e ".[diarization]"
+
+# For ASR on enhanced segments (Whisper)
+pip install -e ".[asr]"
 ```
 
 Run the tests:
@@ -77,6 +81,21 @@ python examples/tensor_backprop.py --device cpu
 ### GSS validation experiment
 
 [Experiment setup and results](gss_validation/README.md)
+
+### CHiME-8 integration test (diarization -> GSS -> ASR)
+
+[chime8_integration/](chime8_integration/README.md) runs the full pipeline with a single
+script, `run.sh`, on a CHiME-8 DASR session (DiPCo dev S28 by default):
+1. multi-channel pyannote + DOVER-Lap diarization (`gss-diarize`);
+2. per-segment GSS (`gss-enhance`);
+3. per-segment Whisper ASR (`gss-asr`);
+4. a hypothesis SegLST scored with tcpWER and cpWER by the official CHiME-8 scoring
+   (`chime-utils score` from [chime-utils](https://github.com/chimechallenge/chime-utils)),
+   and with DER.
+
+The recipe submits its Slurm jobs through **[rotari](https://github.com/rotari-dev/rotari)**,
+so install rotari first ([installation](https://github.com/rotari-dev/rotari#installation)).
+The `gss_frontend` package itself does not depend on rotari.
 
 ## Usage
 
@@ -583,87 +602,57 @@ Then use the generated RTTM file with GSS as shown in the [Usage](#usage) exampl
 
 ### Multi-channel diarization
 
-For multi-channel audio, run diarization on each channel independently and merge
-the results using [dover-lap](https://github.com/desh2608/dover-lap):
-
-```python
-from pyannote.audio import Pipeline
-import soundfile as sf
-import torch
-import numpy as np
-
-# Load pipeline
-pipeline = Pipeline.from_pretrained(
-    "pyannote/speaker-diarization-3.1",
-    use_auth_token="<your_hf_token>"
-)
-pipeline.to(torch.device("cuda:0"))
-
-# Load multi-channel audio
-audio_multichannel, sr = sf.read("meeting.wav")  # shape: (samples, channels)
-
-# Run diarization on each channel
-diarizations = []
-for ch_idx in range(audio_multichannel.shape[1]):
-    channel_audio = audio_multichannel[:, ch_idx]
-
-    # Write temporary mono audio
-    temp_file = f"_temp_ch{ch_idx}.wav"
-    sf.write(temp_file, channel_audio, sr)
-
-    # Run diarization
-    diarization = pipeline(temp_file)
-    diarizations.append(diarization)
-
-# Merge using dover-lap
-from dover_lap import DiariaziationComparator
-
-# Convert to RTTM strings for merging
-rttms = [str(d) for d in diarizations]
-merged = DiariaziationComparator().optimal_threshold(rttms)
-
-# Save merged result
-with open("meeting_merged.rttm", "w") as f:
-    merged.write_rttm(f)
-```
-
-Or use the command-line tool:
+For multi-channel audio, `gss-diarize` runs pyannote on each channel independently and merges
+the per-channel hypotheses with [DOVER-Lap](https://github.com/desh2608/dover-lap):
 
 ```bash
-gss-diarize \
-  --audio ch0.wav ch1.wav ch2.wav \
-  --output meeting.rttm \
-  --hf-token <your_hf_token>
+# Mono files, one per channel
+gss-diarize --audio ch0.wav ch1.wav ch2.wav --output meeting.rttm
+
+# Selected channels of a single multi-channel file
+gss-diarize --audio meeting_4ch.wav --channels 0 2 --output meeting.rttm
 ```
+
+- **Output:** written as RTTM, or as SegLST when `--output` ends in `.seglst`/`.json` or
+  `--output-format seglst` is given.
+- **Recording id:** `--session-id` sets the id written to the output (default: stem of the
+  first `--audio` file).
+- **UEM:** with `--uem`, both the per-channel and the merged turns are cropped to that
+  recording's scoring regions.
+- **DOVER-Lap label mapping:** `--label-mapping` defaults to `hungarian`. It is pairwise, so
+  it scales to tens of channels. The alternative, `greedy`, builds a cost tensor that is
+  exponential in the number of channels.
+- **Speaker count:** `--num-speakers`, `--min-speakers` and `--max-speakers` are passed to
+  pyannote for every channel. `--max-output-speakers N` instead keeps the N speakers with
+  the most speech in the output (after the DOVER-Lap merge) and drops the others' turns.
+  With many channels, prefer letting pyannote estimate the count per channel and applying a
+  known count with `--max-output-speakers`: forcing it per channel can merge two speakers
+  on every channel, which DOVER-Lap then cannot undo.
+- **Single hypothesis:** `--merge-only` with a single input skips DOVER-Lap and only crops
+  the turns to the UEM.
+- **Gated models:** the pyannote models are gated on HuggingFace. Accept their user
+  conditions and run `huggingface-cli login`, or pass `--hf-token`.
+- **pyannote.audio 3.3 with torch >= 2.6:** set `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1` to
+  load the (trusted) pyannote checkpoints.
 
 **Distributed multi-channel diarization:**
 
-For parallel processing of multiple channels, run diarization on each channel separately and merge:
+Run one job per channel, then merge the results:
 
 ```bash
-# Process each channel in parallel (e.g., 3 SLURM jobs)
-gss-diarize --audio ch0.wav --output ch0.rttm --hf-token <token>
-gss-diarize --audio ch1.wav --output ch1.rttm --hf-token <token>
-gss-diarize --audio ch2.wav --output ch2.rttm --hf-token <token>
+# Process each channel in parallel (e.g., one SLURM job per channel)
+gss-diarize --audio S28_U01.CH1.wav --session-id S28 --uem all.uem --output ch/U01.CH1.rttm
+gss-diarize --audio S28_U01.CH2.wav --session-id S28 --uem all.uem --output ch/U01.CH2.rttm
+# ...
 
-# After all channels complete, merge the results
-gss-diarize --merge-only --audio ch0.rttm ch1.rttm ch2.rttm \
-  --output merged.rttm
+# After all channels complete, merge them with DOVER-Lap (no pyannote needed),
+# keeping the 4 speakers with the most speech
+gss-diarize --merge-only --audio ch/*.rttm --session-id S28 --uem all.uem \
+    --max-output-speakers 4 --output S28.rttm
 ```
 
-**Channel selection:**
-
-For single multi-channel files, select specific channels to process:
-
-```bash
-# 4-channel audio: process only channels 0 and 2
-gss-diarize --audio meeting_4ch.wav \
-  --channels 0 2 \
-  --output meeting.rttm \
-  --hf-token <token>
-
-# Useful for microphone array selection or debugging specific mics
-```
+See [chime8_integration/](chime8_integration/README.md) for a complete example on CHiME-8
+DiPCo (35 channels).
 
 **Citations for diarization:**
 
@@ -704,6 +693,39 @@ For `dover-lap` (multi-channel merging):
   year={2021},
 }
 ```
+
+## ASR on enhanced segments (Optional)
+
+`gss-asr` transcribes every segment written by `gss-enhance --output-seglst` with
+[Whisper](https://github.com/openai/whisper) (`pip install -e ".[asr]"`):
+- **Output:** a SegLST with one entry per segment, keeping `session_id`, `speaker`,
+  `start_time`, `end_time` and `audio_path` and putting the recognized text in `words`. It can
+  be scored directly with `meeteval-wer cpwer`/`tcpwer`, or, in the CHiME-8 submission layout
+  (`dev/dipco.json`, ...), with `chime-utils score tcpwer`.
+- **Resampling:** audio at other sample rates is resampled to 16 kHz.
+- **Failures:** decoding errors are not masked; the command fails instead of writing
+  placeholder text.
+
+```bash
+gss-enhance --audio meeting.wav --diarization meeting.rttm \
+  --output-dir enhanced --output-seglst segments
+gss-asr --seglst enhanced/segments.seglst --output hyp.json --model large-v3 --language en
+
+# Distributed: one ASR job per gss-enhance group
+gss-asr --seglst enhanced/segments_3.seglst --output asr/group_3.json --language en
+
+# Distributed independently of the GSS groups: group 3 of 100 duration-balanced groups over the
+# segments of all SegLSTs (the split does not depend on the order of the files)
+gss-asr --seglst enhanced/segments_*.seglst --num-groups 100 --group-id 3 \
+  --output asr/group_3_of_100.json --language en
+```
+
+Relative `audio_path` entries are resolved against the parent of the SegLST's directory, which
+is where `gss-enhance` makes them relative to; use `--audio-root` to override. `--fp16 auto`
+(default) uses half precision only on GPUs with compute capability >= 7.0. Each job reads the
+Whisper checkpoint (about 3 GB for `large-v3`) once; when many jobs start together, keep it on a
+fast shared file system with `--model-dir` (Whisper's download directory, default
+`~/.cache/whisper`). See `gss-asr --help` for all options.
 
 ## Iterative denoising workflow
 
@@ -770,7 +792,7 @@ masks       = gss(x_enc, a_enc)       # (1, spk, F, N)
 mask_t      = masks[:, :1]            # target speaker
 mask_u      = masks.sum(1, keepdim=True) - mask_t
 target_enc, _ = mc(input=x_enc, mask=mask_t, mask_undesired=mask_u)
-out, _      = synthesis(input=target_enc)
+out, _      = synthesis(input=target_enc, length=audio_3d.size(-1))  # keep all T samples
 enhanced    = out[0, 0]               # (T,) — still a Tensor, gradients intact
 
 loss = enhanced.abs().mean()
@@ -917,7 +939,7 @@ spectrograms (shape `(B, C, F, N)` complex):
 | Class | Description |
 |---|---|
 | `AudioToSpectrogram` | STFT: waveform → complex spectrogram |
-| `SpectrogramToAudio` | iSTFT: complex spectrogram → waveform |
+| `SpectrogramToAudio` | iSTFT: complex spectrogram → waveform (pass `length=T` to get exactly `T` samples; otherwise the tail after the last full hop is dropped) |
 | `MaskBasedDereverbWPE` | Iterative WPE dereverberation |
 | `MaskEstimatorGSS` | cACGMM mask estimation |
 | `MaskBasedBeamformer` | Mask-based multichannel beamformer |

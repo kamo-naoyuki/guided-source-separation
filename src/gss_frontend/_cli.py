@@ -518,18 +518,22 @@ Examples:
             str(diarization) if isinstance(diarization, (str, Path)) else str(diarization[0])
         )
         diar_data = meeteval.io.load(diar_file)
+        if hasattr(diar_data, "to_seglst"):
+            # RTTM/STM/CTM lines -> dicts with session_id/speaker/start_time/end_time.
+            diar_data = diar_data.to_seglst()
+        if args.diarization_session_id is not None:
+            diar_data = [
+                segment
+                for segment in diar_data
+                if segment.get("session_id") == args.diarization_session_id
+            ]
 
         # Get unique speakers
         speakers = set()
         total_duration = 0.0
         for segment in diar_data:
-            # Handle both dict and Segment object formats
-            if isinstance(segment, dict):
-                speaker = segment.get("speaker", segment.get("spk", "unknown"))
-                end = segment.get("end", segment.get("end_time", segment.get("end_sample", 0)))
-            else:
-                speaker = segment.speaker
-                end = segment.end
+            speaker = segment.get("speaker", segment.get("spk", "unknown"))
+            end = segment.get("end", segment.get("end_time", segment.get("end_sample", 0)))
 
             if speaker is not None and end is not None:
                 speakers.add(speaker)
@@ -591,9 +595,7 @@ Examples:
                     start = float(cast(SupportsFloat, start))
                     end = float(cast(SupportsFloat, end))
                     seg_dict = {
-                        "segment": segment.get(
-                            "segment", f"{start:.2f}-{end:.2f}"
-                        ),
+                        "segment": segment.get("segment", f"{start:.2f}-{end:.2f}"),
                         "speaker": "all_speakers",
                         "start": start,
                         "end": end,
