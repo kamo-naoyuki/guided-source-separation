@@ -18,6 +18,8 @@
 # DIARIZATION=oracle ./run.sh replaces the diarization by the reference segments,
 # DIAR_MODEL=pyannote/speaker-diarization ./run.sh uses the pyannote 2.1 pipeline, and
 # NUM_SPEAKERS= ./run.sh keeps every speaker found by DOVER-Lap.
+# RETRY_ON and NO_RETRY_ON are optional, space-separated rotari retry conditions,
+# e.g. NO_RETRY_ON='exit:3 kind:oom' ./run.sh.
 set -euo pipefail
 
 script_path=$(readlink -f "$0")
@@ -30,7 +32,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --stage) stage=$2; shift 2 ;;
         --stop-stage) stop_stage=$2; shift 2 ;;
-        -h | --help) sed -n '2,20p' "${script_path}"; exit 0 ;;
+        -h | --help) sed -n '2,22p' "${script_path}"; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
@@ -78,6 +80,21 @@ project=${ROTARI_PROJECT:-gss-${dataset}-${split}-${session}-${diar_tag}}
 # Limits concurrent Slurm jobs, including rotari matrix jobs.
 slurm_concurrency=${SLURM_CONCURRENCY:-25}
 retry=${RETRY:-1}  # automatic retries of failed jobs (e.g. a broken GPU node)
+retry_on=()
+no_retry_on=()
+if [ -n "${RETRY_ON:-}" ]; then
+    read -r -a retry_on <<<"${RETRY_ON}"
+fi
+if [ -n "${NO_RETRY_ON:-}" ]; then
+    read -r -a no_retry_on <<<"${NO_RETRY_ON}"
+fi
+retry_opts=()
+for condition in "${retry_on[@]}"; do
+    retry_opts+=(--retry-on "${condition}")
+done
+for condition in "${no_retry_on[@]}"; do
+    retry_opts+=(--no-retry-on "${condition}")
+done
 gpu_opts=${GPU_OPTS:---gres=gpu:1 --cpus-per-task=4}
 asr_gpu_opts=${ASR_GPU_OPTS:-${gpu_opts}}  # e.g. partitions that see WHISPER_CACHE
 cpu_opts=${CPU_OPTS:---cpus-per-task=2}
@@ -185,7 +202,8 @@ m.RTTM.new(m.load(sys.argv[1])).dump(sys.argv[2])' "${ref}" "${exp_dir}/diar/${s
             rotari_add --job-name diarize-channel --executor-option="${gpu_opts} --mem=16G" \
                 "${job_env[@]}" --env "${pyannote_env}" \
                 --matrix "CH=$(IFS=,; echo "${todo[*]}")" -- \
-                bash -c '"$BIN/gss-diarize" --audio "$AUDIO_DIR/${SESSION}_$CH.wav" \
+                bash -c 'echo "channel=$CH" > "$ROTARI_LABEL_FILE"
+                    "$BIN/gss-diarize" --audio "$AUDIO_DIR/${SESSION}_$CH.wav" \
                     --session-id "$SESSION" --uem "$UEM" --model "$DIAR_MODEL" \
                     --output "$EXP/diar/channels/$CH.rttm"'
             deps=(--depends-on diarize-channel)
@@ -217,7 +235,8 @@ m.RTTM.new(m.load(sys.argv[1])).dump(sys.argv[2])' "${ref}" "${exp_dir}/diar/${s
         rm -f "${exp_dir}"/asr/*  # an ASR group may contain segments of every GSS group
         rotari_add --job-name gss --executor-option="${gpu_opts} --mem=16G" \
             "${job_env[@]}" "${deps[@]}" --matrix "GROUP=$(IFS=,; echo "${todo[*]}")" -- \
-            bash -c '"$BIN/gss-enhance" --audio "$AUDIO_DIR/${SESSION}"_U*.wav \
+            bash -c 'echo "gss group=$GROUP" > "$ROTARI_LABEL_FILE"
+                "$BIN/gss-enhance" --audio "$AUDIO_DIR/${SESSION}"_U*.wav \
                 --channel-length-mode trim --diarization "$EXP/diar/$SESSION.rttm" \
                 --diarization-session-id "$SESSION" --uem "$UEM" \
                 --num-groups "$NUM_GROUPS" --group-id "$GROUP" \
@@ -235,7 +254,8 @@ m.RTTM.new(m.load(sys.argv[1])).dump(sys.argv[2])' "${ref}" "${exp_dir}/diar/${s
     if [ "${#todo[@]}" -gt 0 ]; then
         rotari_add --job-name asr --executor-option="${asr_gpu_opts} --mem=16G" \
             "${job_env[@]}" "${deps[@]}" --matrix "GROUP=$(IFS=,; echo "${todo[*]}")" -- \
-            bash -c '"$BIN/gss-asr" --seglst "$EXP"/gss/segments_*_of_"$NUM_GROUPS".seglst \
+            bash -c 'echo "asr group=$GROUP" > "$ROTARI_LABEL_FILE"
+                "$BIN/gss-asr" --seglst "$EXP"/gss/segments_*_of_"$NUM_GROUPS".seglst \
                 --num-groups "$ASR_NUM_GROUPS" --group-id "$GROUP" \
                 --output "$EXP/asr/group_${GROUP}_of_${ASR_NUM_GROUPS}.json" \
                 --model "$ASR_MODEL" --model-dir "$WHISPER_CACHE" --language en'
@@ -244,8 +264,10 @@ m.RTTM.new(m.load(sys.argv[1])).dump(sys.argv[2])' "${ref}" "${exp_dir}/diar/${s
 
     if [ "${queued}" -eq 1 ]; then
         "${rotari}" run -b "${rotari_basedir}" -p "${project}" --async \
-            --slurm-concurrency "${slurm_concurrency}" --retry "${retry}" \
+            --slurm-concurrency "${slurm_concurrency}" --retry "${retry}" "${retry_opts[@]}" \
             --note "run.sh stage 1: ${dataset} ${split} ${session}"
+        echo "  Inspect jobs: ${rotari} show -b ${rotari_basedir} -p ${project}"
+        echo "  Resubmit a running job: ${rotari} resubmit -b ${rotari_basedir} -p ${project} --cancel --executor-option=--exclude=NODE JOB_ID"
         if ! "${rotari}" wait -b "${rotari_basedir}" "${project}"; then
             echo "Some jobs failed. Inspect them with" >&2
             echo "  ${rotari} lineage -b ${rotari_basedir} -p ${project}" >&2
